@@ -4,6 +4,7 @@ OS Concept: Synchronization, Critical Sections, Mutex Locks
 """
 
 import queue
+from itertools import count
 import threading
 import time
 from dataclasses import dataclass, field
@@ -53,7 +54,14 @@ class OrderQueue:
     - Condition Variables — waiting when queue is empty
     """
 
-    def __init__(self):
+    def __init__(self, policy="aging", aging_seconds=2.0):
+        if policy not in {"aging", "priority", "fcfs"}:
+            raise ValueError(f"Unknown scheduling policy: {policy}")
+        if not 0 < aging_seconds < float("inf"):
+            raise ValueError("aging_seconds must be finite and positive")
+        self.policy = policy
+        self.aging_seconds = aging_seconds
+        self._sequence = count()
         self._pq = queue.PriorityQueue()        # Underlying priority queue
         self._lock = threading.Lock()            # Mutex lock for shared state
         self._active_orders: dict[str, Order] = {}  # All known orders
@@ -66,15 +74,24 @@ class OrderQueue:
     def enqueue(self, order: Order) -> None:
         """Add an order to the priority queue (critical section)."""
         with self._lock:   # Acquire mutex — critical section start
-            self._pq.put((order.priority, order.created_at, order))
+            self._pq.put((self._rank(order), order.created_at, next(self._sequence), order))
             self._active_orders[order.order_id] = order
             self._metrics["total_enqueued"] += 1
         # Mutex automatically released — critical section end
 
-    def dequeue(self) -> Optional[Order]:
+    def _rank(self, order: Order) -> float:
+        if self.policy == "fcfs":
+            return order.created_at
+        if self.policy == "priority":
+            return order.priority
+        # p - (now - arrival) / interval has the same ordering as
+        # arrival + p * interval because every pending job shares now.
+        return order.created_at + order.priority * self.aging_seconds
+
+    def dequeue(self, timeout=1) -> Optional[Order]:
         """Remove and return the highest-priority order (blocks if empty)."""
         try:
-            _, _, order = self._pq.get(timeout=1)
+            _, _, _, order = self._pq.get(timeout=timeout)
             return order
         except queue.Empty:
             return None
